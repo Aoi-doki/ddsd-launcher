@@ -32,6 +32,15 @@ struct Latest {
     game_size: u64,
     #[serde(default)]
     launcher_version: String,
+    // The launcher's own update (Windows exe, same field names as launcher 1.x reads), plus an optional Linux binary.
+    #[serde(default)]
+    launcher_exe: String,
+    #[serde(default)]
+    launcher_sha256: String,
+    #[serde(default)]
+    launcher_linux: String,
+    #[serde(default)]
+    launcher_linux_sha256: String,
 }
 
 #[derive(Serialize)]
@@ -473,6 +482,144 @@ fn uninstall() -> Result<(), String> {
     Ok(())
 }
 
+// "2.0.1" > "2.0"; a suffix after "-" is ignored, like launcher 1.x's NewerThan.
+fn newer(a: &str, b: &str) -> bool {
+    let parse = |v: &str| -> Vec<u64> { v.split('-').next().unwrap_or("").split('.').map(|p| p.trim().parse().unwrap_or(0)).collect() };
+    let (x, y) = (parse(a), parse(b));
+    for i in 0..x.len().max(y.len()) {
+        let (p, q) = (x.get(i).copied().unwrap_or(0), y.get(i).copied().unwrap_or(0));
+        if p != q {
+            return p > q;
+        }
+    }
+    false
+}
+
+fn launcher_asset(l: &Latest) -> (String, String) {
+    if cfg!(windows) {
+        (l.launcher_exe.clone(), l.launcher_sha256.clone())
+    } else {
+        (l.launcher_linux.clone(), l.launcher_linux_sha256.clone())
+    }
+}
+
+fn sibling(p: &Path, ext: &str) -> PathBuf {
+    PathBuf::from(format!("{}.{}", p.to_string_lossy(), ext))
+}
+
+/// A newer launcher in the feed for this platform, if there is one.
+#[tauri::command]
+async fn launcher_update() -> Result<Option<String>, String> {
+    let l = check_update().await?;
+    let (name, _) = launcher_asset(&l);
+    Ok(if !name.is_empty() && newer(&l.launcher_version, LAUNCHER_VERSION) { Some(l.launcher_version) } else { None })
+}
+
+/// Same steps as launcher 1.x: download next to the running exe, check it, rename the running exe to .old (a running
+/// exe can be renamed but not overwritten), move the new one in, start it with --finish-self-update and quit.
+#[tauri::command]
+async fn self_update(app: AppHandle) -> Result<(), String> {
+    let l = check_update().await?;
+    let (name, sha) = launcher_asset(&l);
+    if name.is_empty() || !newer(&l.launcher_version, LAUNCHER_VERSION) {
+        return Err("The launcher is already up to date.".into());
+    }
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let (fresh, old) = (sibling(&me, "new"), sibling(&me, "old"));
+    let _ = fs::remove_file(&fresh);
+    download(&app, &name, &fresh).await?;
+    if !sha.is_empty() {
+        let f = fresh.clone();
+        let got = tauri::async_runtime::spawn_blocking(move || sha256_file(&f)).await.map_err(|e| e.to_string())??;
+        if !got.eq_ignore_ascii_case(&sha) {
+            let _ = fs::remove_file(&fresh);
+            return Err("The launcher download was damaged (checksum mismatch). Please try again.".into());
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fresh, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
+    replace_exe(&me, &fresh, &old)?;
+    std::process::Command::new(&me).args(["--finish-self-update", "x"]).spawn().map_err(|e| e.to_string())?;
+    app.exit(0);
+    Ok(())
+}
+
+fn replace_exe(me: &Path, fresh: &Path, old: &Path) -> Result<(), String> {
+    let _ = fs::remove_file(old);
+    fs::rename(me, old).map_err(|e| format!("Could not replace the launcher: {}", e))?;
+    if let Err(e) = fs::rename(fresh, me) {
+        let _ = fs::rename(old, me); // put the working launcher back
+        return Err(format!("Could not replace the launcher: {}", e));
+    }
+    Ok(())
+}
+
+/// After an update (by this launcher or by launcher 1.x): wait for the old process to end, then delete its .old copy.
+fn finish_self_update(after_update: bool) {
+    if after_update {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+    }
+    let Ok(me) = std::env::current_exe() else { return };
+    let old = sibling(&me, "old");
+    for _ in 0..10 {
+        if !old.exists() || fs::remove_file(&old).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+}
+
+/// Windows "Installed apps > Uninstall": launcher 1.x registered `"DDSD Launcher.exe" --uninstall [--quiet]`, and an
+/// update keeps that entry, so launcher 2 must answer it too. Same steps as 1.x: game files, shortcuts, the entry, and
+/// the install folder (only our own, and only once we have exited).
+#[cfg(windows)]
+fn uninstall_windows(quiet: bool) {
+    use std::os::windows::process::CommandExt;
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("taskkill").args(["/F", "/IM", GAME_EXE]).creation_flags(NO_WINDOW).output();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let key = if std::env::var("DDSD_HOME").is_ok() { "DokiDokiSecondDraft-test" } else { "DokiDokiSecondDraft" };
+    if std::env::var("DDSD_NO_SHORTCUTS").is_err() {
+        let lnk = "Doki Doki Second Draft.lnk";
+        if let Some(d) = dirs::desktop_dir() {
+            let _ = fs::remove_file(d.join(lnk));
+        }
+        if let Some(d) = dirs::data_dir() {
+            let _ = fs::remove_file(d.join("Microsoft/Windows/Start Menu/Programs").join(lnk));
+        }
+    }
+    let _ = std::process::Command::new("reg")
+        .args(["delete", &format!("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}", key), "/f"])
+        .creation_flags(NO_WINDOW)
+        .output();
+    let h = home();
+    let expected = std::env::var("DDSD_HOME").map(PathBuf::from)
+        .unwrap_or_else(|_| dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("DDSD"));
+    let same = fs::canonicalize(&h).ok().zip(fs::canonicalize(&expected).ok()).map(|(a, b)| a == b).unwrap_or(false);
+    if !same || !h.join("DDSD Launcher.exe").exists() {
+        return;
+    }
+    for d in ["game", "download", "new", "mods"] {
+        let _ = fs::remove_dir_all(h.join(d));
+    }
+    // The running exe can't delete itself: a hidden cmd finishes the job once we've exited.
+    let _ = std::process::Command::new("cmd")
+        .raw_arg(format!("/c ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"{}\"", h.to_string_lossy()))
+        .creation_flags(NO_WINDOW)
+        .spawn();
+    if !quiet {
+        // (msg.exe is missing on Home editions; a PowerShell message box works everywhere)
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command",
+                "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('Doki Doki Second Draft has been uninstalled. Thanks for playing!', 'Uninstall DDSD') | Out-Null"])
+            .creation_flags(NO_WINDOW)
+            .spawn();
+    }
+}
+
 #[tauri::command]
 fn open_dir(path: String) -> Result<(), String> {
     #[cfg(windows)]
@@ -483,10 +630,17 @@ fn open_dir(path: String) -> Result<(), String> {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--uninstall") {
+        uninstall_windows(args.iter().any(|a| a == "--quiet"));
+        return;
+    }
+    finish_self_update(args.iter().any(|a| a == "--finish-self-update"));
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![status, check_update, news, install, find_ddlc, use_ddlc, play, uninstall, open_dir,
+        .invoke_handler(tauri::generate_handler![status, check_update, launcher_update, self_update, news, install, find_ddlc, use_ddlc, play, uninstall, open_dir,
             mods::list_mods, mods::play_mod, mods::open_mod_folder, mods::remove_mod, mods::find_full_ddlc, mods::check_full_ddlc,
             mods::add_mod, mods::catalog, mods::install_hub_mod, mods::share_mod, mods::report_mod, mods::beta_state,
             mods::beta_join, mods::beta_leave])
@@ -528,6 +682,38 @@ mod tests {
         assert!(b.join("game/audio.rpa").exists());
         assert!(!b.join("old-file.txt").exists());
         assert!(b.join("game/scripts.rpa").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn launcher_versions() {
+        assert!(newer("2.0.1", "2.0"));
+        assert!(newer("2.1", "2.0.9"));
+        assert!(newer("10.0", "9.9"));
+        assert!(!newer("2.0", "2.0"));
+        assert!(!newer("2.0.0", "2.0"));
+        assert!(!newer("1.8", "2.0"));
+        assert!(!newer("2.0-beta", "2.0"));
+        assert!(!newer("", "2.0"));
+    }
+
+    #[test]
+    fn swap_launcher_exe() {
+        let base = std::env::temp_dir().join("ddsd-launcher-test3");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let me = base.join("DDSD Launcher.exe");
+        let (fresh, old) = (sibling(&me, "new"), sibling(&me, "old"));
+        fs::write(&me, "v1").unwrap();
+        fs::write(&old, "stale").unwrap();
+        fs::write(&fresh, "v2").unwrap();
+        replace_exe(&me, &fresh, &old).unwrap();
+        assert_eq!(fs::read_to_string(&me).unwrap(), "v2");
+        assert_eq!(fs::read_to_string(&old).unwrap(), "v1");
+        assert!(!fresh.exists());
+        // a missing download leaves the working launcher in place
+        assert!(replace_exe(&me, &fresh, &old).is_err());
+        assert_eq!(fs::read_to_string(&me).unwrap(), "v2");
         let _ = fs::remove_dir_all(&base);
     }
 

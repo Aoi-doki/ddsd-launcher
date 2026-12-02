@@ -128,6 +128,7 @@ async function refresh() {
     say("Could not reach the update server. You can still play what is installed.", true);
   }
   render();
+  if (latest) void offerLauncherUpdate();
   if (!status.ddlc_ok && status.installed) {
     if (await invoke<boolean>("find_ddlc")) {
       status = await invoke<Status>("status");
@@ -136,6 +137,32 @@ async function refresh() {
     } else {
       say("DDSD needs your own copy of DDLC (audio, fonts and images files). Point me at it.");
     }
+  }
+}
+
+// A newer launcher in the feed: ask once per run (like launcher 1.x), then swap it in and restart.
+let launcherAsked = false;
+async function offerLauncherUpdate() {
+  if (launcherAsked || busy) return;
+  launcherAsked = true;
+  let v: string | null = null;
+  try {
+    v = await invoke<string | null>("launcher_update");
+  } catch {
+    return;
+  }
+  if (!v || !(await confirmAsk(`There's a new version of the launcher (${v}). Update it now? It takes a second.`))) return;
+  busy = true;
+  bar.hidden = false;
+  fill.style.width = "0%";
+  render();
+  try {
+    await invoke("self_update"); // the launcher restarts itself when this works
+  } catch (e) {
+    busy = false;
+    bar.hidden = true;
+    say(`Launcher update failed: ${e}`, true);
+    render();
   }
 }
 
