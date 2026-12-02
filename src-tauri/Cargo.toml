@@ -1,6 +1,6 @@
 [package]
 name = "ddsd-launcher"
-version = "2.0.0"
+version = "2.0.1"
 description = "Launcher and updater for Doki Doki Second Draft"
 edition = "2021"
 license = "MIT"

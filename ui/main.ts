@@ -266,6 +266,94 @@ listen<Progress>("progress", (e) => {
   }
 });
 
+// News posts are written for Discord: headings, **bold**, *italic*, ||spoilers||, `code`, [links](url), bare urls and
+// "- " lists. Built as DOM nodes (never innerHTML), so a post can't inject markup into the launcher.
+const INLINE = /(\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\s][^*\n]*\*|\|\|[^|\n]+\|\||`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\)|https?:\/\/[^\s<>()]+[^\s<>().,!?:;'"])/;
+
+function link(text: string, url: string): HTMLAnchorElement {
+  const a = document.createElement("a");
+  a.href = url;
+  a.textContent = text;
+  a.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    void openUrl(url);
+  });
+  return a;
+}
+
+function inline(text: string): Node[] {
+  const out: Node[] = [];
+  text.split(INLINE).forEach((part, i) => {
+    if (!part) return;
+    if (i % 2 === 0) {
+      out.push(document.createTextNode(part));
+    } else if (part.startsWith("**") || part.startsWith("__")) {
+      const b = document.createElement("strong");
+      b.append(...inline(part.slice(2, -2)));
+      out.push(b);
+    } else if (part.startsWith("||")) {
+      const sp = document.createElement("span");
+      sp.className = "spoiler";
+      sp.title = "Spoiler: click to show";
+      sp.tabIndex = 0;
+      sp.append(...inline(part.slice(2, -2)));
+      const show = () => sp.classList.add("shown");
+      sp.addEventListener("click", show);
+      sp.addEventListener("keydown", (e) => (e.key === "Enter" || e.key === " ") && show());
+      out.push(sp);
+    } else if (part.startsWith("*")) {
+      const em = document.createElement("em");
+      em.append(...inline(part.slice(1, -1)));
+      out.push(em);
+    } else if (part.startsWith("`")) {
+      const c = document.createElement("code");
+      c.textContent = part.slice(1, -1);
+      out.push(c);
+    } else if (part.startsWith("[")) {
+      const m = /^\[([^\]]+)\]\((.+)\)$/.exec(part)!;
+      out.push(link(m[1], m[2]));
+    } else {
+      out.push(link(part, part));
+    }
+  });
+  return out;
+}
+
+function renderMarkdown(body: string): HTMLElement[] {
+  const blocks: HTMLElement[] = [];
+  let para: HTMLParagraphElement | null = null;
+  let list: HTMLUListElement | null = null;
+  for (const raw of body.replace(/\r/g, "").split("\n")) {
+    const line = raw.trimEnd();
+    const head = /^#{1,3}\s+(.*)$/.exec(line);
+    const item = /^\s*(?:[-*•])\s+(.*)$/.exec(line);
+    if (!line.trim()) {
+      para = null; // any number of blank lines is one gap
+      list = null;
+    } else if (head) {
+      const h = document.createElement("h3");
+      h.append(...inline(head[1]));
+      blocks.push(h);
+      para = list = null;
+    } else if (item) {
+      if (!list) blocks.push((list = document.createElement("ul")));
+      const li = document.createElement("li");
+      li.append(...inline(item[1]));
+      list.append(li);
+      para = null;
+    } else {
+      if (!para) {
+        blocks.push((para = document.createElement("p")));
+      } else {
+        para.append(document.createElement("br"));
+      }
+      para.append(...inline(line.trim()));
+      list = null;
+    }
+  }
+  return blocks;
+}
+
 function paintNews(items: NewsItem[]) {
   const box = $("news");
   box.replaceChildren();
@@ -274,9 +362,7 @@ function paintNews(items: NewsItem[]) {
     a.className = `card post ${it.kind}`;
     const h = document.createElement("h2");
     h.textContent = it.title;
-    const p = document.createElement("p");
-    p.textContent = it.body;
-    a.append(h, p);
+    a.append(h, ...renderMarkdown(it.body));
     box.append(a);
   }
   if (!items.length) box.innerHTML = '<p class="muted">Nothing new yet.</p>';

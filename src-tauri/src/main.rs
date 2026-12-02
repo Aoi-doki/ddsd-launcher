@@ -14,7 +14,7 @@ use tauri::{AppHandle, Emitter};
 const FEED: &str = "https://github.com/Aoi-doki/ddsd-releases/releases/latest/download/";
 const NEWS: &str = "https://aoi-doki.github.io/ddsd/news.json";
 pub const RPAS: [&str; 3] = ["audio.rpa", "fonts.rpa", "images.rpa"];
-const LAUNCHER_VERSION: &str = "2.0";
+const LAUNCHER_VERSION: &str = "2.0.1";
 
 #[cfg(windows)]
 const GAME_EXE: &str = "DokiDokiSecondDraft.exe";
